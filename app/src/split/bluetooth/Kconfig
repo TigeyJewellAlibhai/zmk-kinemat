@@ -30,6 +30,12 @@ if ZMK_SPLIT_ROLE_CENTRAL
 config ZMK_SPLIT_BLE_CENTRAL_PERIPHERALS
     int "Number of peripherals that will connect to the central."
 
+config ZMK_SPLIT_BLE_CENTRAL_SCAN
+    bool "Scan for split peripherals"
+    default y
+    help
+      Disable only when no BLE split peripheral should be connected.
+
 menuconfig ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING
     bool "Fetch Peripheral Battery Level Info"
     help

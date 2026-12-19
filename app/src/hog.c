@@ -18,6 +18,10 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/endpoints_types.h>
 #include <zmk/hog.h>
 #include <zmk/hid.h>
+#if IS_ENABLED(CONFIG_ZMK_BLE_MOUSE_TX_FLOW_CONTROL)
+#include <zmk/event_manager.h>
+#include <zmk/events/endpoint_changed.h>
+#endif
 #if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
 #include <zmk/pointing/resolution_multipliers.h>
 #endif // IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
@@ -410,6 +414,200 @@ int zmk_hog_send_consumer_report(struct zmk_hid_consumer_report_body *report) {
 
 #if IS_ENABLED(CONFIG_ZMK_POINTING)
 
+#if IS_ENABLED(CONFIG_ZMK_BLE_MOUSE_TX_FLOW_CONTROL)
+
+struct pending_mouse_report {
+    zmk_mouse_button_flags_t buttons;
+    int64_t x;
+    int64_t y;
+    int64_t scroll_x;
+    int64_t scroll_y;
+};
+
+BUILD_ASSERT(CONFIG_ZMK_BLE_MOUSE_REPORT_QUEUE_SIZE >= 2);
+
+/* Relative motion can be combined only across reports with the same buttons. */
+static struct pending_mouse_report mouse_reports[CONFIG_ZMK_BLE_MOUSE_REPORT_QUEUE_SIZE];
+static size_t mouse_report_head;
+static size_t mouse_report_count;
+static struct k_spinlock mouse_report_lock;
+static struct bt_conn *mouse_tx_conn;
+static bool mouse_tx_in_flight;
+static uint32_t mouse_tx_generation;
+
+static void send_mouse_report_callback(struct k_work *work);
+static K_WORK_DEFINE(hog_mouse_work, send_mouse_report_callback);
+
+static void mouse_report_reset_locked(void) {
+    mouse_report_head = 0;
+    mouse_report_count = 0;
+    mouse_tx_in_flight = false;
+    mouse_tx_conn = NULL;
+    mouse_tx_generation++;
+}
+
+static void mouse_report_retry_callback(struct k_work *work) {
+    k_work_submit_to_queue(&hog_work_q, &hog_mouse_work);
+}
+
+static K_WORK_DELAYABLE_DEFINE(hog_mouse_retry_work, mouse_report_retry_callback);
+
+static void mouse_report_sent(struct bt_conn *conn, void *user_data) {
+    uint32_t generation = (uint32_t)(uintptr_t)user_data;
+    k_spinlock_key_t key = k_spin_lock(&mouse_report_lock);
+    bool current = mouse_tx_in_flight && mouse_tx_conn == conn &&
+                   mouse_tx_generation == generation;
+    if (current) {
+        mouse_tx_in_flight = false;
+        mouse_tx_conn = NULL;
+    }
+    bool pending = current && mouse_report_count > 0;
+    k_spin_unlock(&mouse_report_lock, key);
+    if (pending) {
+        k_work_submit_to_queue(&hog_work_q, &hog_mouse_work);
+    }
+}
+
+static void mouse_report_disconnected(struct bt_conn *conn, uint8_t reason) {
+    k_spinlock_key_t key = k_spin_lock(&mouse_report_lock);
+    if (mouse_tx_in_flight && mouse_tx_conn == conn) {
+        mouse_report_reset_locked();
+    }
+    k_spin_unlock(&mouse_report_lock, key);
+}
+
+BT_CONN_CB_DEFINE(hog_mouse_conn_callbacks) = {.disconnected = mouse_report_disconnected};
+
+static int mouse_endpoint_changed(const zmk_event_t *event) {
+    k_spinlock_key_t key = k_spin_lock(&mouse_report_lock);
+    mouse_report_reset_locked();
+    k_spin_unlock(&mouse_report_lock, key);
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(hog_mouse_endpoint, mouse_endpoint_changed);
+ZMK_SUBSCRIPTION(hog_mouse_endpoint, zmk_endpoint_changed);
+
+static void send_mouse_report_callback(struct k_work *work) {
+    struct bt_conn *conn = zmk_ble_active_profile_conn();
+    k_spinlock_key_t key = k_spin_lock(&mouse_report_lock);
+    if (conn == NULL) {
+        mouse_report_reset_locked();
+        k_spin_unlock(&mouse_report_lock, key);
+        return;
+    }
+    if (mouse_tx_in_flight || mouse_report_count == 0) {
+        k_spin_unlock(&mouse_report_lock, key);
+        bt_conn_unref(conn);
+        return;
+    }
+
+    struct pending_mouse_report *pending = &mouse_reports[mouse_report_head];
+    struct zmk_hid_mouse_report_body report = {
+        .buttons = pending->buttons,
+        .d_x = CLAMP(pending->x, INT16_MIN, INT16_MAX),
+        .d_y = CLAMP(pending->y, INT16_MIN, INT16_MAX),
+        .d_scroll_x = CLAMP(pending->scroll_x, INT16_MIN, INT16_MAX),
+        .d_scroll_y = CLAMP(pending->scroll_y, INT16_MIN, INT16_MAX),
+    };
+    mouse_tx_in_flight = true;
+    mouse_tx_conn = conn;
+    uint32_t generation = ++mouse_tx_generation;
+    k_spin_unlock(&mouse_report_lock, key);
+
+    struct bt_gatt_notify_params notify_params = {
+        .attr = &hog_svc.attrs[13],
+        .data = &report,
+        .len = sizeof(report),
+        .func = mouse_report_sent,
+        .user_data = (void *)(uintptr_t)generation,
+    };
+    int err = bt_gatt_notify_cb(conn, &notify_params);
+
+    key = k_spin_lock(&mouse_report_lock);
+    bool current = mouse_tx_generation == generation;
+    /* Producers may have added motion while notification allocation blocked. */
+    if (current && !err) {
+        pending = &mouse_reports[mouse_report_head];
+        pending->x -= report.d_x;
+        pending->y -= report.d_y;
+        pending->scroll_x -= report.d_scroll_x;
+        pending->scroll_y -= report.d_scroll_y;
+        if (!pending->x && !pending->y && !pending->scroll_x && !pending->scroll_y) {
+            mouse_report_head = (mouse_report_head + 1) % ARRAY_SIZE(mouse_reports);
+            mouse_report_count--;
+        }
+    } else if (current && err) {
+        mouse_tx_in_flight = false;
+        mouse_tx_conn = NULL;
+    }
+    k_spin_unlock(&mouse_report_lock, key);
+
+    if (current && err) {
+        LOG_WRN("Cannot send BLE mouse report (%d)", err);
+        if (err == -EPERM) {
+            int security_err = bt_conn_set_security(conn, BT_SECURITY_L2);
+            if (security_err && security_err != -EALREADY) {
+                LOG_WRN("Cannot request BLE security (%d)", security_err);
+            }
+        }
+        if (err == -EPERM || err == -ENOMEM || err == -EAGAIN) {
+            int retry_err = k_work_reschedule_for_queue(&hog_work_q, &hog_mouse_retry_work,
+                                                        K_MSEC(100));
+            if (retry_err < 0) {
+                LOG_ERR("Cannot schedule mouse report retry (%d)", retry_err);
+            }
+        } else {
+            key = k_spin_lock(&mouse_report_lock);
+            if (mouse_tx_generation == generation) {
+                mouse_report_reset_locked();
+            }
+            k_spin_unlock(&mouse_report_lock, key);
+        }
+    }
+    bt_conn_unref(conn);
+}
+
+int zmk_hog_send_mouse_report(struct zmk_hid_mouse_report_body *report) {
+    k_spinlock_key_t key = k_spin_lock(&mouse_report_lock);
+    struct pending_mouse_report *pending = NULL;
+    bool overflow = false;
+    if (mouse_report_count) {
+        size_t tail = (mouse_report_head + mouse_report_count - 1) % ARRAY_SIZE(mouse_reports);
+        if (mouse_reports[tail].buttons == report->buttons) {
+            pending = &mouse_reports[tail];
+        }
+    }
+    if (pending == NULL) {
+        if (mouse_report_count == ARRAY_SIZE(mouse_reports)) {
+            size_t tail = (mouse_report_head + mouse_report_count - 1) % ARRAY_SIZE(mouse_reports);
+            pending = &mouse_reports[tail];
+            overflow = true;
+        } else {
+            size_t tail = (mouse_report_head + mouse_report_count) % ARRAY_SIZE(mouse_reports);
+            pending = &mouse_reports[tail];
+            mouse_report_count++;
+        }
+        *pending = (struct pending_mouse_report){.buttons = report->buttons};
+    }
+    pending->x += report->d_x;
+    pending->y += report->d_y;
+    pending->scroll_x += report->d_scroll_x;
+    pending->scroll_y += report->d_scroll_y;
+    bool submit = !mouse_tx_in_flight;
+    k_spin_unlock(&mouse_report_lock, key);
+
+    if (submit) {
+        k_work_submit_to_queue(&hog_work_q, &hog_mouse_work);
+    }
+    if (overflow) {
+        LOG_WRN("BLE mouse button transition queue full; preserved latest state");
+        return -ENOSPC;
+    }
+    return 0;
+}
+
+#else
 K_MSGQ_DEFINE(zmk_hog_mouse_msgq, sizeof(struct zmk_hid_mouse_report_body),
               CONFIG_ZMK_BLE_MOUSE_REPORT_QUEUE_SIZE, 4);
 
@@ -460,6 +658,7 @@ int zmk_hog_send_mouse_report(struct zmk_hid_mouse_report_body *report) {
 
     return 0;
 };
+#endif /* CONFIG_ZMK_BLE_MOUSE_TX_FLOW_CONTROL */
 #endif // IS_ENABLED(CONFIG_ZMK_POINTING)
 
 static int zmk_hog_init(void) {

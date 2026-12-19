@@ -782,6 +782,10 @@ static void split_central_process_connection(struct bt_conn *conn) {
 }
 
 static int stop_scanning(void) {
+    if (!IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_SCAN)) {
+        return 0;
+    }
+
     LOG_DBG("Stopping peripheral scanning");
     is_scanning = false;
 
@@ -883,6 +887,11 @@ static void split_central_device_found(const bt_addr_le_t *addr, int8_t rssi, ui
 }
 
 static int start_scanning(void) {
+    if (!IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_SCAN)) {
+        LOG_INF("Split peripheral scanning disabled by configuration");
+        return 0;
+    }
+
     if (!is_enabled) {
         LOG_DBG("Not scanning, we're disabled");
         return 0;

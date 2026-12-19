@@ -223,6 +223,13 @@ config ZMK_BLE_MOUSE_REPORT_QUEUE_SIZE
     int "Max number of mouse HID reports to queue for sending over BLE"
     default 20
 
+config ZMK_BLE_MOUSE_TX_FLOW_CONTROL
+    bool "Pace BLE mouse reports using transmission completion"
+    depends on ZMK_POINTING
+    help
+      Keep at most one mouse notification in flight and combine pending
+      relative movement while preserving mouse button transitions.
+
 config ZMK_BLE_CLEAR_BONDS_ON_START
     bool "Configuration that clears all bond information from the keyboard on startup."
 
